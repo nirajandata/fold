@@ -26,13 +26,15 @@ enable_testing()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     find_program(AS_EXECUTABLE as)
-    if(AS_EXECUTABLE)
+    find_program(AR_EXECUTABLE ar)
+    if(AS_EXECUTABLE AND AR_EXECUTABLE)
         add_test(
             NAME linker-smoke
             COMMAND
                 ${CMAKE_COMMAND}
                 "-DFOLD=$<TARGET_FILE:fold>"
                 "-DASSEMBLER=${AS_EXECUTABLE}"
+                "-DARCHIVER=${AR_EXECUTABLE}"
                 "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/linker-smoke"
                 "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/linker_smoke.cmake"

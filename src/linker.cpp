@@ -3,6 +3,7 @@ module;
 #include <elf.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -13,6 +14,7 @@ module;
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -104,10 +106,10 @@ struct InputFile {
     }
 };
 
-InputFile load_input(const std::filesystem::path& path) {
-    InputFile input{.path = path, .bytes = read_file(path)};
+InputFile parse_input(std::filesystem::path path, Bytes bytes) {
+    InputFile input{.path = std::move(path), .bytes = std::move(bytes)};
     if (input.bytes.size() < sizeof(Elf64_Ehdr)) {
-        fail(path.string() + ": not an ELF64 object file");
+        fail(input.path.string() + ": not an ELF64 object file");
     }
 
     const auto header = read_at<Elf64_Ehdr>(input.bytes, 0, "ELF header");
@@ -116,13 +118,13 @@ InputFile load_input(const std::filesystem::path& path) {
         header.e_ident[EI_DATA] != ELFDATA2LSB ||
         header.e_type != ET_REL || header.e_machine != EM_X86_64 ||
         header.e_version != EV_CURRENT) {
-        fail(path.string() + ": expected a little-endian x86-64 ELF relocatable object");
+        fail(input.path.string() + ": expected a little-endian x86-64 ELF relocatable object");
     }
     if (header.e_shentsize != sizeof(Elf64_Shdr) || header.e_shnum == 0 ||
         !range_fits(header.e_shoff,
                     static_cast<std::uint64_t>(header.e_shnum) * sizeof(Elf64_Shdr),
                     input.bytes.size())) {
-        fail(path.string() + ": invalid ELF section table");
+        fail(input.path.string() + ": invalid ELF section table");
     }
 
     input.sections.reserve(header.e_shnum);
@@ -141,11 +143,11 @@ InputFile load_input(const std::filesystem::path& path) {
                 section.sh_entsize != sizeof(Elf64_Sym) ||
                 section.sh_size % sizeof(Elf64_Sym) != 0 ||
                 !range_fits(section.sh_offset, section.sh_size, input.bytes.size())) {
-                fail(path.string() + ": invalid symbol table");
+                fail(input.path.string() + ": invalid symbol table");
             }
             const auto& strings_section = input.sections[section.sh_link];
             if (!range_fits(strings_section.sh_offset, strings_section.sh_size, input.bytes.size())) {
-                fail(path.string() + ": invalid symbol string table");
+                fail(input.path.string() + ": invalid symbol string table");
             }
             SymbolTable table;
             table.strings.assign(input.bytes.begin() + strings_section.sh_offset,
@@ -161,13 +163,203 @@ InputFile load_input(const std::filesystem::path& path) {
             input.symbol_tables.push_back(std::move(table));
         } else if (section.sh_type != SHT_NOBITS &&
                    !range_fits(section.sh_offset, section.sh_size, input.bytes.size())) {
-            fail(path.string() + ": section extends beyond end of file");
+            fail(input.path.string() + ": section extends beyond end of file");
         }
     }
     if (input.symbol_tables.empty()) {
-        fail(path.string() + ": object file has no symbol table");
+        fail(input.path.string() + ": object file has no symbol table");
     }
     return input;
+}
+
+std::string trim_archive_field(const Byte* data, std::size_t size) {
+    while (size > 0 && data[size - 1] == ' ') {
+        --size;
+    }
+    return std::string(reinterpret_cast<const char*>(data), size);
+}
+
+std::uint64_t parse_archive_number(std::string_view value, std::string_view field) {
+    while (!value.empty() && value.front() == ' ') {
+        value.remove_prefix(1);
+    }
+    while (!value.empty() && value.back() == ' ') {
+        value.remove_suffix(1);
+    }
+    std::uint64_t result = 0;
+    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), result);
+    if (value.empty() || error != std::errc{} || end != value.data() + value.size()) {
+        fail("invalid archive " + std::string(field));
+    }
+    return result;
+}
+
+struct ArchiveMember {
+    std::string name;
+    Bytes bytes;
+};
+
+std::vector<ArchiveMember> read_archive(const std::filesystem::path& path, const Bytes& bytes) {
+    constexpr std::string_view archive_magic = "!<arch>\n";
+    constexpr std::string_view thin_magic = "!<thin>\n";
+    if (bytes.size() >= thin_magic.size() &&
+        std::memcmp(bytes.data(), thin_magic.data(), thin_magic.size()) == 0) {
+        fail(path.string() + ": thin archives are not supported");
+    }
+    if (bytes.size() < archive_magic.size() ||
+        std::memcmp(bytes.data(), archive_magic.data(), archive_magic.size()) != 0) {
+        fail(path.string() + ": invalid archive header");
+    }
+
+    std::vector<ArchiveMember> members;
+    Bytes long_names;
+    std::uint64_t cursor = archive_magic.size();
+    while (cursor < bytes.size()) {
+        if (!range_fits(cursor, 60, bytes.size())) {
+            fail(path.string() + ": truncated archive member header");
+        }
+        const auto* header = bytes.data() + cursor;
+        if (header[58] != '`' || header[59] != '\n') {
+            fail(path.string() + ": invalid archive member header");
+        }
+        auto name = trim_archive_field(header, 16);
+        const auto member_size =
+            parse_archive_number(std::string_view(reinterpret_cast<const char*>(header + 48), 10),
+                                 "member size");
+        const auto data_offset = cursor + 60;
+        if (!range_fits(data_offset, member_size, bytes.size())) {
+            fail(path.string() + ": archive member extends beyond end of file");
+        }
+
+        if (name == "//") {
+            long_names.assign(bytes.begin() + data_offset,
+                              bytes.begin() + data_offset + member_size);
+        } else if (name != "/" && name != "/SYM64/" &&
+                   !name.starts_with("__.SYMDEF")) {
+            auto object_offset = data_offset;
+            auto object_size = member_size;
+            if (name.starts_with("#1/")) {
+                const auto name_size = parse_archive_number(
+                    std::string_view(name).substr(3), "BSD member name length");
+                if (name_size > object_size) {
+                    fail(path.string() + ": invalid BSD archive member name");
+                }
+                name.assign(reinterpret_cast<const char*>(bytes.data() + object_offset),
+                            static_cast<std::size_t>(name_size));
+                object_offset += name_size;
+                object_size -= name_size;
+            } else if (name.size() > 1 && name.front() == '/') {
+                const auto name_offset =
+                    parse_archive_number(std::string_view(name).substr(1), "long member name");
+                if (name_offset >= long_names.size()) {
+                    fail(path.string() + ": invalid long archive member name offset");
+                }
+                const auto* begin =
+                    reinterpret_cast<const char*>(long_names.data() + name_offset);
+                const auto remaining = long_names.size() - name_offset;
+                const auto* end = static_cast<const char*>(std::memchr(begin, '\n', remaining));
+                if (end == nullptr) {
+                    fail(path.string() + ": unterminated long archive member name");
+                }
+                name.assign(begin, end);
+                if (!name.empty() && name.back() == '/') {
+                    name.pop_back();
+                }
+            } else if (!name.empty() && name.back() == '/') {
+                name.pop_back();
+            }
+            members.push_back({std::move(name),
+                               Bytes(bytes.begin() + object_offset,
+                                     bytes.begin() + object_offset + object_size)});
+        }
+
+        cursor = data_offset + member_size;
+        if ((cursor & 1U) != 0) {
+            ++cursor;
+        }
+    }
+    return members;
+}
+
+std::unordered_set<std::string> unresolved_symbols(const std::vector<InputFile>& inputs) {
+    std::unordered_set<std::string> defined;
+    std::unordered_set<std::string> unresolved;
+    for (const auto& input : inputs) {
+        for (const auto& table : input.symbol_tables) {
+            for (const auto& symbol : table.symbols) {
+                const auto binding = ELF64_ST_BIND(symbol.st_info);
+                if (binding != STB_GLOBAL && binding != STB_WEAK) {
+                    continue;
+                }
+                const auto name = input.symbol_name(table, symbol);
+                if (name.empty()) {
+                    continue;
+                }
+                if (symbol.st_shndx != SHN_UNDEF) {
+                    defined.insert(name);
+                } else if (binding == STB_GLOBAL) {
+                    unresolved.insert(name);
+                }
+            }
+        }
+    }
+    for (const auto& name : defined) {
+        unresolved.erase(name);
+    }
+    return unresolved;
+}
+
+bool defines_needed_symbol(const InputFile& member,
+                           const std::unordered_set<std::string>& needed) {
+    for (const auto& table : member.symbol_tables) {
+        for (const auto& symbol : table.symbols) {
+            const auto binding = ELF64_ST_BIND(symbol.st_info);
+            if ((binding == STB_GLOBAL || binding == STB_WEAK) &&
+                symbol.st_shndx != SHN_UNDEF) {
+                if (needed.contains(member.symbol_name(table, symbol))) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool is_archive(const Bytes& bytes) {
+    constexpr std::string_view magic = "!<arch>\n";
+    constexpr std::string_view thin_magic = "!<thin>\n";
+    return (bytes.size() >= magic.size() &&
+            std::memcmp(bytes.data(), magic.data(), magic.size()) == 0) ||
+           (bytes.size() >= thin_magic.size() &&
+            std::memcmp(bytes.data(), thin_magic.data(), thin_magic.size()) == 0);
+}
+
+void add_archive_members(const std::filesystem::path& path, const Bytes& bytes,
+                         std::vector<InputFile>& inputs) {
+    auto raw_members = read_archive(path, bytes);
+    std::vector<InputFile> members;
+    members.reserve(raw_members.size());
+    for (auto& member : raw_members) {
+        members.push_back(parse_input(path.string() + "(" + member.name + ")",
+                                      std::move(member.bytes)));
+    }
+
+    std::vector<bool> extracted(members.size(), false);
+    bool changed;
+    do {
+        changed = false;
+        for (std::size_t index = 0; index < members.size(); ++index) {
+            if (extracted[index]) {
+                continue;
+            }
+            const auto needed = unresolved_symbols(inputs);
+            if (defines_needed_symbol(members[index], needed)) {
+                inputs.push_back(std::move(members[index]));
+                extracted[index] = true;
+                changed = true;
+            }
+        }
+    } while (changed);
 }
 
 struct SectionRef {
@@ -395,7 +587,7 @@ void copy_allocated_sections(const std::vector<InputFile>& inputs, Bytes& image)
     }
 }
 
-Bytes link_objects(std::vector<InputFile>& inputs) {
+Bytes link_objects(std::vector<InputFile>& inputs, std::string_view entry_name) {
     std::vector<SectionRef> text;
     std::vector<SectionRef> read_only;
     std::vector<SectionRef> writable;
@@ -471,9 +663,9 @@ Bytes link_objects(std::vector<InputFile>& inputs) {
         }
     }
 
-    const auto entry = globals.find("_start");
+    const auto entry = globals.find(std::string(entry_name));
     if (entry == globals.end() || !entry->second.defined) {
-        fail("entry symbol '_start' was not found");
+        fail("entry symbol '" + std::string(entry_name) + "' was not found");
     }
 
     Bytes image(static_cast<std::size_t>(writable_file_end), 0);
@@ -531,21 +723,28 @@ Bytes link_objects(std::vector<InputFile>& inputs) {
 
 void print_usage(std::string_view executable) {
     std::cout << "Usage: " << executable << " [OPTIONS] FILE...\n\n"
-              << "Link static x86-64 ELF executables from relocatable object files.\n\n"
+              << "Link static x86-64 ELF executables from object files and archives.\n\n"
               << "Options:\n"
               << "  -o, --output FILE  Write output to FILE (default: a.out)\n"
+              << "  -e, --entry SYMBOL Set the entry point (default: _start)\n"
               << "  -h, --help         Show this help message\n"
               << "  -v, --version      Show the version\n";
 }
 
 int run_linker(const std::filesystem::path& output,
-               const std::vector<std::filesystem::path>& paths) {
+               const std::vector<std::filesystem::path>& paths,
+               const std::string& entry_name) {
     std::vector<InputFile> inputs;
     inputs.reserve(paths.size());
     for (const auto& path : paths) {
-        inputs.push_back(load_input(path));
+        auto bytes = read_file(path);
+        if (is_archive(bytes)) {
+            add_archive_members(path, bytes, inputs);
+        } else {
+            inputs.push_back(parse_input(path, std::move(bytes)));
+        }
     }
-    auto image = link_objects(inputs);
+    auto image = link_objects(inputs, entry_name);
 
     std::ofstream file(output, std::ios::binary | std::ios::trunc);
     if (!file) {
@@ -570,6 +769,7 @@ int run_linker(const std::filesystem::path& output,
 int fold::run(int argc, char** argv) {
     std::filesystem::path output = "a.out";
     std::vector<std::filesystem::path> inputs;
+    std::string entry_name = "_start";
     bool positional_only = false;
 
     try {
@@ -588,10 +788,23 @@ int fold::run(int argc, char** argv) {
                     fail("missing argument for " + std::string(argument));
                 }
                 output = argv[index];
+            } else if (!positional_only && (argument == "-e" || argument == "--entry")) {
+                if (++index >= argc) {
+                    fail("missing argument for " + std::string(argument));
+                }
+                entry_name = argv[index];
+                if (entry_name.empty()) {
+                    fail("missing entry symbol");
+                }
             } else if (!positional_only && argument.starts_with("--output=")) {
                 output = argument.substr(std::string_view("--output=").size());
                 if (output.empty()) {
                     fail("missing output file name");
+                }
+            } else if (!positional_only && argument.starts_with("--entry=")) {
+                entry_name = argument.substr(std::string_view("--entry=").size());
+                if (entry_name.empty()) {
+                    fail("missing entry symbol");
                 }
             } else if (!positional_only && argument.starts_with('-')) {
                 fail("unknown option: " + std::string(argument));
@@ -603,7 +816,7 @@ int fold::run(int argc, char** argv) {
             print_usage(argv[0]);
             return 1;
         }
-        return run_linker(output, inputs);
+        return run_linker(output, inputs, entry_name);
     } catch (const std::exception& error) {
         std::cerr << "fold: " << error.what() << '\n';
         return 1;
