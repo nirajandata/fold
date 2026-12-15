@@ -11,14 +11,31 @@ set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-add_library(fold_core INTERFACE)
-target_include_directories(fold_core INTERFACE
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:include>
-)
-
 add_executable(fold src/main.cpp)
-target_link_libraries(fold PRIVATE fold_core)
+target_sources(fold
+    PRIVATE
+        FILE_SET CXX_MODULES
+        TYPE CXX_MODULES
+        FILES src/fold.cppm
+    PRIVATE
+        src/linker.cpp
+)
 target_compile_features(fold PRIVATE cxx_std_26)
 
 enable_testing()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    find_program(AS_EXECUTABLE as)
+    if(AS_EXECUTABLE)
+        add_test(
+            NAME linker-smoke
+            COMMAND
+                ${CMAKE_COMMAND}
+                "-DFOLD=$<TARGET_FILE:fold>"
+                "-DASSEMBLER=${AS_EXECUTABLE}"
+                "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/linker-smoke"
+                "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/linker_smoke.cmake"
+        )
+    endif()
+endif()
