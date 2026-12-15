@@ -4,11 +4,13 @@ module;
 
 #include <algorithm>
 #include <charconv>
+#include <cctype>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -89,6 +91,7 @@ struct InputFile {
     Bytes bytes;
     std::vector<Elf64_Shdr> sections;
     std::vector<SectionLocation> locations;
+    std::vector<bool> discarded_sections;
     std::vector<SymbolTable> symbol_tables;
     std::unordered_map<std::size_t, std::size_t> symbol_table_by_section;
 
@@ -134,6 +137,7 @@ InputFile parse_input(std::filesystem::path path, Bytes bytes) {
             "ELF section header"));
     }
     input.locations.resize(input.sections.size());
+    input.discarded_sections.resize(input.sections.size(), false);
 
     for (std::size_t index = 0; index < input.sections.size(); ++index) {
         const auto& section = input.sections[index];
@@ -172,6 +176,54 @@ InputFile parse_input(std::filesystem::path path, Bytes bytes) {
     return input;
 }
 
+void discard_duplicate_comdat_groups(std::vector<InputFile>& inputs) {
+    std::unordered_set<std::string> seen_signatures;
+    for (auto& input : inputs) {
+        for (std::size_t section_index = 0; section_index < input.sections.size();
+             ++section_index) {
+            const auto& group = input.sections[section_index];
+            if (group.sh_type != SHT_GROUP) {
+                continue;
+            }
+            if (group.sh_entsize != sizeof(std::uint32_t) ||
+                group.sh_size < sizeof(std::uint32_t) ||
+                group.sh_size % sizeof(std::uint32_t) != 0 ||
+                group.sh_link >= input.sections.size()) {
+                fail(input.path.string() + ": invalid section group");
+            }
+            const auto table_it = input.symbol_table_by_section.find(group.sh_link);
+            if (table_it == input.symbol_table_by_section.end()) {
+                fail(input.path.string() + ": section group has no symbol table");
+            }
+            const auto flags = read_at<std::uint32_t>(input.bytes, group.sh_offset, "group flags");
+            if ((flags & GRP_COMDAT) == 0) {
+                continue;
+            }
+            const auto& table = input.symbol_tables[table_it->second];
+            if (group.sh_info >= table.symbols.size()) {
+                fail(input.path.string() + ": invalid COMDAT signature symbol");
+            }
+            const auto signature = input.symbol_name(table, table.symbols[group.sh_info]);
+            if (signature.empty()) {
+                fail(input.path.string() + ": empty COMDAT signature");
+            }
+            if (seen_signatures.insert(signature).second) {
+                continue;
+            }
+            const auto member_count = group.sh_size / sizeof(std::uint32_t);
+            for (std::uint64_t member = 1; member < member_count; ++member) {
+                const auto section = read_at<std::uint32_t>(
+                    input.bytes, group.sh_offset + member * sizeof(std::uint32_t),
+                    "COMDAT member index");
+                if (section == 0 || section >= input.sections.size()) {
+                    fail(input.path.string() + ": invalid COMDAT member section");
+                }
+                input.discarded_sections[section] = true;
+            }
+        }
+    }
+}
+
 std::string trim_archive_field(const Byte* data, std::size_t size) {
     while (size > 0 && data[size - 1] == ' ') {
         --size;
@@ -197,17 +249,18 @@ std::uint64_t parse_archive_number(std::string_view value, std::string_view fiel
 struct ArchiveMember {
     std::string name;
     Bytes bytes;
+    bool external = false;
 };
+
+bool is_discarded_symbol(const InputFile& input, const Elf64_Sym& symbol);
 
 std::vector<ArchiveMember> read_archive(const std::filesystem::path& path, const Bytes& bytes) {
     constexpr std::string_view archive_magic = "!<arch>\n";
     constexpr std::string_view thin_magic = "!<thin>\n";
-    if (bytes.size() >= thin_magic.size() &&
-        std::memcmp(bytes.data(), thin_magic.data(), thin_magic.size()) == 0) {
-        fail(path.string() + ": thin archives are not supported");
-    }
+    const bool thin = bytes.size() >= thin_magic.size() &&
+                      std::memcmp(bytes.data(), thin_magic.data(), thin_magic.size()) == 0;
     if (bytes.size() < archive_magic.size() ||
-        std::memcmp(bytes.data(), archive_magic.data(), archive_magic.size()) != 0) {
+        (!thin && std::memcmp(bytes.data(), archive_magic.data(), archive_magic.size()) != 0)) {
         fail(path.string() + ": invalid archive header");
     }
 
@@ -227,15 +280,17 @@ std::vector<ArchiveMember> read_archive(const std::filesystem::path& path, const
             parse_archive_number(std::string_view(reinterpret_cast<const char*>(header + 48), 10),
                                  "member size");
         const auto data_offset = cursor + 60;
-        if (!range_fits(data_offset, member_size, bytes.size())) {
+        const bool symbol_table = name == "/" || name == "/SYM64/" ||
+                                  name.starts_with("__.SYMDEF");
+        const bool has_archive_payload = !thin || name == "//" || symbol_table;
+        if (has_archive_payload && !range_fits(data_offset, member_size, bytes.size())) {
             fail(path.string() + ": archive member extends beyond end of file");
         }
 
         if (name == "//") {
             long_names.assign(bytes.begin() + data_offset,
                               bytes.begin() + data_offset + member_size);
-        } else if (name != "/" && name != "/SYM64/" &&
-                   !name.starts_with("__.SYMDEF")) {
+        } else if (!symbol_table) {
             auto object_offset = data_offset;
             auto object_size = member_size;
             if (name.starts_with("#1/")) {
@@ -269,11 +324,12 @@ std::vector<ArchiveMember> read_archive(const std::filesystem::path& path, const
                 name.pop_back();
             }
             members.push_back({std::move(name),
-                               Bytes(bytes.begin() + object_offset,
-                                     bytes.begin() + object_offset + object_size)});
+                               thin ? Bytes{} : Bytes(bytes.begin() + object_offset,
+                                                      bytes.begin() + object_offset + object_size),
+                               thin});
         }
 
-        cursor = data_offset + member_size;
+        cursor = data_offset + (has_archive_payload ? member_size : 0);
         if ((cursor & 1U) != 0) {
             ++cursor;
         }
@@ -289,6 +345,9 @@ std::unordered_set<std::string> unresolved_symbols(const std::vector<InputFile>&
             for (const auto& symbol : table.symbols) {
                 const auto binding = ELF64_ST_BIND(symbol.st_info);
                 if (binding != STB_GLOBAL && binding != STB_WEAK) {
+                    continue;
+                }
+                if (is_discarded_symbol(input, symbol)) {
                     continue;
                 }
                 const auto name = input.symbol_name(table, symbol);
@@ -315,7 +374,8 @@ bool defines_needed_symbol(const InputFile& member,
         for (const auto& symbol : table.symbols) {
             const auto binding = ELF64_ST_BIND(symbol.st_info);
             if ((binding == STB_GLOBAL || binding == STB_WEAK) &&
-                symbol.st_shndx != SHN_UNDEF) {
+                symbol.st_shndx != SHN_UNDEF &&
+                !is_discarded_symbol(member, symbol)) {
                 if (needed.contains(member.symbol_name(table, symbol))) {
                     return true;
                 }
@@ -334,14 +394,20 @@ bool is_archive(const Bytes& bytes) {
             std::memcmp(bytes.data(), thin_magic.data(), thin_magic.size()) == 0);
 }
 
+bool is_discarded_symbol(const InputFile& input, const Elf64_Sym& symbol) {
+    return symbol.st_shndx < input.discarded_sections.size() &&
+           input.discarded_sections[symbol.st_shndx];
+}
+
 void add_archive_members(const std::filesystem::path& path, const Bytes& bytes,
                          std::vector<InputFile>& inputs) {
     auto raw_members = read_archive(path, bytes);
     std::vector<InputFile> members;
     members.reserve(raw_members.size());
     for (auto& member : raw_members) {
+        auto member_bytes = member.external ? read_file(member.name) : std::move(member.bytes);
         members.push_back(parse_input(path.string() + "(" + member.name + ")",
-                                      std::move(member.bytes)));
+                                      std::move(member_bytes)));
     }
 
     std::vector<bool> extracted(members.size(), false);
@@ -362,17 +428,144 @@ void add_archive_members(const std::filesystem::path& path, const Bytes& bytes,
     } while (changed);
 }
 
+void add_input(const std::filesystem::path& path, Bytes bytes,
+               std::vector<InputFile>& inputs) {
+    if (is_archive(bytes)) {
+        add_archive_members(path, bytes, inputs);
+    } else {
+        inputs.push_back(parse_input(path, std::move(bytes)));
+    }
+}
+
 struct SectionRef {
     std::size_t input;
     std::size_t section;
 };
+
+struct InputToken {
+    enum class Kind { file, start_group, end_group };
+    Kind kind = Kind::file;
+    std::filesystem::path path;
+};
+
+struct ParsedScript {
+    std::vector<InputToken> inputs;
+    std::string entry;
+};
+
+std::vector<std::string> tokenize_script(std::string_view source) {
+    std::vector<std::string> tokens;
+    for (std::size_t index = 0; index < source.size();) {
+        const auto character = static_cast<unsigned char>(source[index]);
+        if (std::isspace(character) || source[index] == ';') {
+            ++index;
+        } else if (source[index] == '#') {
+            while (index < source.size() && source[index] != '\n') {
+                ++index;
+            }
+        } else if (source[index] == '/' && index + 1 < source.size() &&
+                   source[index + 1] == '*') {
+            index += 2;
+            const auto end = source.find("*/", index);
+            if (end == std::string_view::npos) {
+                fail("unterminated linker script comment");
+            }
+            index = end + 2;
+        } else if (source[index] == '(' || source[index] == ')' || source[index] == ',') {
+            tokens.emplace_back(1, source[index++]);
+        } else if (source[index] == '"') {
+            ++index;
+            std::string value;
+            while (index < source.size() && source[index] != '"') {
+                if (source[index] == '\\' && index + 1 < source.size()) {
+                    ++index;
+                }
+                value.push_back(source[index++]);
+            }
+            if (index == source.size()) {
+                fail("unterminated quoted string in linker script");
+            }
+            ++index;
+            tokens.push_back(std::move(value));
+        } else {
+            const auto start = index;
+            while (index < source.size() &&
+                   !std::isspace(static_cast<unsigned char>(source[index])) &&
+                   source[index] != '(' && source[index] != ')' && source[index] != ',' &&
+                   source[index] != ';') {
+                ++index;
+            }
+            tokens.emplace_back(source.substr(start, index - start));
+        }
+    }
+    return tokens;
+}
+
+ParsedScript parse_linker_script(const std::filesystem::path& path) {
+    const auto bytes = read_file(path);
+    const std::string source(bytes.begin(), bytes.end());
+    const auto tokens = tokenize_script(source);
+    ParsedScript result;
+    for (std::size_t index = 0; index < tokens.size();) {
+        auto directive = tokens[index++];
+        std::transform(directive.begin(), directive.end(), directive.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
+        if (index >= tokens.size() || tokens[index++] != "(") {
+            fail(path.string() + ": expected '(' after " + directive);
+        }
+        std::vector<std::string> arguments;
+        while (index < tokens.size() && tokens[index] != ")") {
+            if (tokens[index] != ",") {
+                arguments.push_back(tokens[index]);
+            }
+            ++index;
+        }
+        if (index == tokens.size()) {
+            fail(path.string() + ": unterminated " + directive + " directive");
+        }
+        ++index;
+
+        if (directive == "ENTRY") {
+            if (arguments.size() != 1) {
+                fail(path.string() + ": ENTRY expects one symbol");
+            }
+            result.entry = arguments.front();
+        } else if (directive == "INPUT" || directive == "GROUP") {
+            if (arguments.empty()) {
+                fail(path.string() + ": " + directive + " expects input files");
+            }
+            if (directive == "GROUP") {
+                result.inputs.push_back({InputToken::Kind::start_group, {}});
+            }
+            for (const auto& name : arguments) {
+                if (name.starts_with("-l")) {
+                    fail(path.string() + ": -l library names are not supported in scripts");
+                }
+                std::filesystem::path input_path = name;
+                if (input_path.is_relative()) {
+                    const auto relative_to_script = path.parent_path() / input_path;
+                    if (std::filesystem::exists(relative_to_script)) {
+                        input_path = relative_to_script;
+                    }
+                }
+                result.inputs.push_back({InputToken::Kind::file, std::move(input_path)});
+            }
+            if (directive == "GROUP") {
+                result.inputs.push_back({InputToken::Kind::end_group, {}});
+            }
+        } else {
+            fail(path.string() + ": unsupported linker script directive: " + directive);
+        }
+    }
+    return result;
+}
 
 enum class SectionGroup { text, read_only, writable, zero_fill };
 
 struct GlobalSymbol {
     std::uint64_t address = 0;
     bool defined = false;
-    bool weak = false;
+    unsigned priority = 0;
 };
 
 std::uint64_t symbol_address(const InputFile& input, const Elf64_Sym& symbol) {
@@ -381,6 +574,9 @@ std::uint64_t symbol_address(const InputFile& input, const Elf64_Sym& symbol) {
     }
     if (symbol.st_shndx == SHN_UNDEF) {
         return 0;
+    }
+    if (symbol.st_shndx == SHN_COMMON) {
+        fail(input.path.string() + ": common symbol was not allocated");
     }
     if (symbol.st_shndx >= SHN_LORESERVE) {
         fail(input.path.string() + ": unsupported special symbol section index");
@@ -435,7 +631,12 @@ void write_value(Bytes& image, std::uint64_t offset, std::uint64_t value,
 void apply_relocations(std::vector<InputFile>& inputs, Bytes& image,
                        const std::unordered_map<std::string, GlobalSymbol>& globals) {
     for (auto& input : inputs) {
-        for (const auto& relocation_section : input.sections) {
+        for (std::size_t relocation_index = 0; relocation_index < input.sections.size();
+             ++relocation_index) {
+            const auto& relocation_section = input.sections[relocation_index];
+            if (input.discarded_sections[relocation_index]) {
+                continue;
+            }
             if (relocation_section.sh_type != SHT_RELA &&
                 relocation_section.sh_type != SHT_REL) {
                 continue;
@@ -447,6 +648,9 @@ void apply_relocations(std::vector<InputFile>& inputs, Bytes& image,
             const auto target_index = relocation_section.sh_info;
             const auto& target = input.sections[target_index];
             const auto& location = input.locations[target_index];
+            if (input.discarded_sections[target_index]) {
+                continue;
+            }
             if ((target.sh_flags & SHF_ALLOC) == 0) {
                 continue;
             }
@@ -496,6 +700,7 @@ void apply_relocations(std::vector<InputFile>& inputs, Bytes& image,
                 }
                 const auto& symbol = table.symbols[symbol_index];
                 std::uint64_t symbol_value = 0;
+                const auto symbol_size = symbol.st_size;
                 if (symbol.st_shndx == SHN_UNDEF) {
                     const auto name = input.symbol_name(table, symbol);
                     if (ELF64_ST_BIND(symbol.st_info) == STB_WEAK) {
@@ -511,11 +716,21 @@ void apply_relocations(std::vector<InputFile>& inputs, Bytes& image,
 
                 std::size_t width;
                 switch (type) {
-                    case R_X86_64_64: width = 8; break;
+                    case R_X86_64_64:
+                    case R_X86_64_PC64:
+                    case R_X86_64_SIZE64: width = 8; break;
                     case R_X86_64_PC32:
                     case R_X86_64_PLT32:
                     case R_X86_64_32:
-                    case R_X86_64_32S: width = 4; break;
+                    case R_X86_64_32S:
+                    case R_X86_64_SIZE32:
+                    case R_X86_64_GOTPCREL:
+                    case R_X86_64_GOTPCRELX:
+                    case R_X86_64_REX_GOTPCRELX: width = 4; break;
+                    case R_X86_64_16:
+                    case R_X86_64_PC16: width = 2; break;
+                    case R_X86_64_8:
+                    case R_X86_64_PC8: width = 1; break;
                     default:
                         fail(input.path.string() + ": unsupported x86-64 relocation type " +
                              std::to_string(type));
@@ -529,41 +744,67 @@ void apply_relocations(std::vector<InputFile>& inputs, Bytes& image,
                         addend = static_cast<std::int64_t>(
                             read_at<std::uint64_t>(image, location.offset + offset,
                                                    "relocation addend"));
-                    } else {
+                    } else if (width == 4) {
                         addend = read_at<std::int32_t>(image, location.offset + offset,
                                                        "relocation addend");
+                    } else if (width == 2) {
+                        addend = read_at<std::int16_t>(image, location.offset + offset,
+                                                       "relocation addend");
+                    } else {
+                        addend = read_at<std::int8_t>(image, location.offset + offset,
+                                                      "relocation addend");
                     }
                 }
 
+                const bool got_relaxed = type == R_X86_64_GOTPCREL ||
+                                         type == R_X86_64_GOTPCRELX ||
+                                         type == R_X86_64_REX_GOTPCRELX;
+                if (got_relaxed) {
+                    if (offset < 2 || image[location.offset + offset - 2] != 0x8b) {
+                        fail(input.path.string() +
+                             ": unsupported instruction for GOTPCRELX relaxation");
+                    }
+                    if (type == R_X86_64_REX_GOTPCRELX &&
+                        (offset < 3 ||
+                         (image[location.offset + offset - 3] & 0xf0) != 0x40)) {
+                        fail(input.path.string() + ": invalid REX GOTPCRELX instruction");
+                    }
+                    image[location.offset + offset - 2] = 0x8d;
+                }
+
                 const auto place = location.address + offset;
-                __int128 value = static_cast<__int128>(symbol_value) + addend;
-                if (type == R_X86_64_PC32 || type == R_X86_64_PLT32) {
+                const bool size_relocation =
+                    type == R_X86_64_SIZE32 || type == R_X86_64_SIZE64;
+                const bool pc_relative =
+                    type == R_X86_64_PC8 || type == R_X86_64_PC16 ||
+                    type == R_X86_64_PC32 || type == R_X86_64_PLT32 ||
+                    type == R_X86_64_PC64 || got_relaxed;
+                __int128 value = static_cast<__int128>(size_relocation ? symbol_size : symbol_value) +
+                                 addend;
+                if (pc_relative) {
                     value -= place;
-                    if (value < std::numeric_limits<std::int32_t>::min() ||
-                        value > std::numeric_limits<std::int32_t>::max()) {
-                        fail(input.path.string() + ": PC-relative relocation is out of range");
+                }
+
+                const bool signed_value =
+                    type == R_X86_64_32S || type == R_X86_64_PC8 ||
+                    type == R_X86_64_PC16 || type == R_X86_64_PC32 ||
+                    type == R_X86_64_PLT32 || type == R_X86_64_PC64 || got_relaxed;
+                const auto bits = width * 8;
+                if (signed_value) {
+                    const __int128 minimum = -(__int128{1} << (bits - 1));
+                    const __int128 maximum = (__int128{1} << (bits - 1)) - 1;
+                    if (value < minimum || value > maximum) {
+                        fail(input.path.string() + ": signed relocation is out of range");
                     }
                     write_value(image, location.offset + offset,
-                                static_cast<std::uint32_t>(static_cast<std::int32_t>(value)),
-                                width, input.path.string());
-                } else if (type == R_X86_64_32) {
-                    if (value < 0 || value > std::numeric_limits<std::uint32_t>::max()) {
-                        fail(input.path.string() + ": 32-bit relocation is out of range");
-                    }
-                    write_value(image, location.offset + offset,
-                                static_cast<std::uint32_t>(value), width, input.path.string());
-                } else if (type == R_X86_64_32S) {
-                    if (value < std::numeric_limits<std::int32_t>::min() ||
-                        value > std::numeric_limits<std::int32_t>::max()) {
-                        fail(input.path.string() + ": signed 32-bit relocation is out of range");
-                    }
-                    write_value(image, location.offset + offset,
-                                static_cast<std::uint32_t>(static_cast<std::int32_t>(value)),
-                                width, input.path.string());
+                                static_cast<std::uint64_t>(value), width, input.path.string());
                 } else {
-                    if (value < 0 ||
-                        value > static_cast<__int128>(std::numeric_limits<std::uint64_t>::max())) {
-                        fail(input.path.string() + ": 64-bit relocation is out of range");
+                    const __int128 maximum =
+                        width == 8 ? static_cast<__int128>(
+                                         std::numeric_limits<std::uint64_t>::max())
+                                   : (__int128{1} << bits) - 1;
+                    if (value < 0 || value > maximum) {
+                        fail(input.path.string() + ": unsigned relocation is out of range");
                     }
                     write_value(image, location.offset + offset,
                                 static_cast<std::uint64_t>(value), width, input.path.string());
@@ -588,6 +829,8 @@ void copy_allocated_sections(const std::vector<InputFile>& inputs, Bytes& image)
 }
 
 Bytes link_objects(std::vector<InputFile>& inputs, std::string_view entry_name) {
+    discard_duplicate_comdat_groups(inputs);
+
     std::vector<SectionRef> text;
     std::vector<SectionRef> read_only;
     std::vector<SectionRef> writable;
@@ -598,7 +841,8 @@ Bytes link_objects(std::vector<InputFile>& inputs, std::string_view entry_name) 
         for (std::size_t section_index = 0; section_index < input.sections.size();
              ++section_index) {
             const auto& section = input.sections[section_index];
-            if ((section.sh_flags & SHF_ALLOC) == 0 || section.sh_size == 0) {
+            if (input.discarded_sections[section_index] ||
+                (section.sh_flags & SHF_ALLOC) == 0 || section.sh_size == 0) {
                 continue;
             }
             if (section.sh_type == SHT_NOBITS) {
@@ -634,6 +878,48 @@ Bytes link_objects(std::vector<InputFile>& inputs, std::string_view entry_name) 
     layout_group(writable, inputs, cursor, SectionGroup::writable);
     const auto writable_file_end = cursor;
     layout_group(zero_fill, inputs, cursor, SectionGroup::zero_fill);
+
+    struct CommonSymbol {
+        std::uint64_t size = 0;
+        std::uint64_t alignment = 1;
+        std::uint64_t address = 0;
+    };
+    std::unordered_map<std::string, CommonSymbol> common_symbols;
+    std::unordered_set<std::string> strong_definitions;
+    for (const auto& input : inputs) {
+        for (const auto& table : input.symbol_tables) {
+            for (const auto& symbol : table.symbols) {
+                const auto binding = ELF64_ST_BIND(symbol.st_info);
+                if ((binding != STB_GLOBAL && binding != STB_WEAK) ||
+                    symbol.st_shndx == SHN_UNDEF || is_discarded_symbol(input, symbol)) {
+                    continue;
+                }
+                const auto name = input.symbol_name(table, symbol);
+                if (name.empty()) {
+                    continue;
+                }
+                if (symbol.st_shndx == SHN_COMMON) {
+                    auto& common = common_symbols[name];
+                    common.size = std::max<std::uint64_t>(common.size, symbol.st_size);
+                    common.alignment =
+                        std::max<std::uint64_t>(common.alignment, symbol.st_value);
+                } else if (binding == STB_GLOBAL) {
+                    strong_definitions.insert(name);
+                }
+            }
+        }
+    }
+    for (auto& [name, common] : common_symbols) {
+        if (strong_definitions.contains(name)) {
+            continue;
+        }
+        cursor = align_up(cursor, common.alignment);
+        common.address = image_base + cursor;
+        if (common.size > std::numeric_limits<std::uint64_t>::max() - cursor) {
+            fail("common symbol layout is too large");
+        }
+        cursor += common.size;
+    }
     const auto writable_memory_end = cursor;
 
     std::unordered_map<std::string, GlobalSymbol> globals;
@@ -644,18 +930,29 @@ Bytes link_objects(std::vector<InputFile>& inputs, std::string_view entry_name) 
                 if (binding != STB_GLOBAL && binding != STB_WEAK) {
                     continue;
                 }
+                if (is_discarded_symbol(input, symbol)) {
+                    continue;
+                }
                 const auto name = input.symbol_name(table, symbol);
                 if (name.empty() || symbol.st_shndx == SHN_UNDEF) {
                     continue;
                 }
-                const bool weak = binding == STB_WEAK;
-                const GlobalSymbol candidate{symbol_address(input, symbol), true, weak};
+                const bool common = symbol.st_shndx == SHN_COMMON;
+                const auto common_it = common_symbols.find(name);
+                if (common && (common_it == common_symbols.end() ||
+                               strong_definitions.contains(name))) {
+                    continue;
+                }
+                const auto priority = common ? 2U : (binding == STB_GLOBAL ? 3U : 1U);
+                const auto address = common ? common_it->second.address
+                                            : symbol_address(input, symbol);
+                const GlobalSymbol candidate{address, true, priority};
                 const auto [it, inserted] = globals.emplace(name, candidate);
                 if (!inserted) {
-                    if (it->second.defined && !it->second.weak && !weak) {
+                    if (it->second.defined && it->second.priority == 3 && priority == 3) {
                         fail("duplicate symbol: " + name);
                     }
-                    if (it->second.weak && !weak) {
+                    if (priority > it->second.priority) {
                         it->second = candidate;
                     }
                 }
@@ -727,23 +1024,68 @@ void print_usage(std::string_view executable) {
               << "Options:\n"
               << "  -o, --output FILE  Write output to FILE (default: a.out)\n"
               << "  -e, --entry SYMBOL Set the entry point (default: _start)\n"
+              << "  -T, --script FILE  Read a limited linker script\n"
+              << "      --start-group  Begin rescanning archives\n"
+              << "      --end-group    End archive rescan group\n"
               << "  -h, --help         Show this help message\n"
               << "  -v, --version      Show the version\n";
 }
 
 int run_linker(const std::filesystem::path& output,
-               const std::vector<std::filesystem::path>& paths,
+               const std::vector<InputToken>& arguments,
                const std::string& entry_name) {
     std::vector<InputFile> inputs;
-    inputs.reserve(paths.size());
-    for (const auto& path : paths) {
-        auto bytes = read_file(path);
-        if (is_archive(bytes)) {
-            add_archive_members(path, bytes, inputs);
-        } else {
-            inputs.push_back(parse_input(path, std::move(bytes)));
+    inputs.reserve(arguments.size());
+    for (std::size_t index = 0; index < arguments.size(); ++index) {
+        const auto& argument = arguments[index];
+        if (argument.kind == InputToken::Kind::end_group) {
+            fail("unexpected --end-group");
         }
+        if (argument.kind == InputToken::Kind::file) {
+            add_input(argument.path, read_file(argument.path), inputs);
+            continue;
+        }
+
+        std::size_t depth = 1;
+        std::size_t end = index + 1;
+        for (; end < arguments.size() && depth != 0; ++end) {
+            if (arguments[end].kind == InputToken::Kind::start_group) {
+                ++depth;
+            } else if (arguments[end].kind == InputToken::Kind::end_group) {
+                --depth;
+            }
+        }
+        if (depth != 0) {
+            fail("missing --end-group");
+        }
+        const auto end_index = end - 1;
+        const auto first_index = index + 1;
+        std::vector<bool> object_added(end_index - first_index, false);
+        bool changed;
+        do {
+            const auto before = inputs.size();
+            for (std::size_t member_index = first_index; member_index < end_index;
+                 ++member_index) {
+                const auto& member = arguments[member_index];
+                if (member.kind != InputToken::Kind::file) {
+                    continue;
+                }
+                auto bytes = read_file(member.path);
+                if (is_archive(bytes)) {
+                    add_archive_members(member.path, bytes, inputs);
+                } else {
+                    const auto object_index = member_index - first_index;
+                    if (!object_added[object_index]) {
+                        inputs.push_back(parse_input(member.path, std::move(bytes)));
+                        object_added[object_index] = true;
+                    }
+                }
+            }
+            changed = inputs.size() != before;
+        } while (changed);
+        index = end_index;
     }
+
     auto image = link_objects(inputs, entry_name);
 
     std::ofstream file(output, std::ios::binary | std::ios::trunc);
@@ -768,8 +1110,10 @@ int run_linker(const std::filesystem::path& output,
 
 int fold::run(int argc, char** argv) {
     std::filesystem::path output = "a.out";
-    std::vector<std::filesystem::path> inputs;
+    std::vector<InputToken> inputs;
     std::string entry_name = "_start";
+    std::string script_entry;
+    bool entry_overridden = false;
     bool positional_only = false;
 
     try {
@@ -796,6 +1140,23 @@ int fold::run(int argc, char** argv) {
                 if (entry_name.empty()) {
                     fail("missing entry symbol");
                 }
+                entry_overridden = true;
+            } else if (!positional_only && (argument == "-T" || argument == "--script")) {
+                if (++index >= argc) {
+                    fail("missing argument for " + std::string(argument));
+                }
+                auto script = parse_linker_script(argv[index]);
+                inputs.insert(inputs.end(), std::make_move_iterator(script.inputs.begin()),
+                              std::make_move_iterator(script.inputs.end()));
+                if (!script.entry.empty()) {
+                    script_entry = std::move(script.entry);
+                }
+            } else if (!positional_only &&
+                       (argument == "--start-group" || argument == "-(")) {
+                inputs.push_back({InputToken::Kind::start_group, {}});
+            } else if (!positional_only &&
+                       (argument == "--end-group" || argument == "-)")) {
+                inputs.push_back({InputToken::Kind::end_group, {}});
             } else if (!positional_only && argument.starts_with("--output=")) {
                 output = argument.substr(std::string_view("--output=").size());
                 if (output.empty()) {
@@ -806,15 +1167,34 @@ int fold::run(int argc, char** argv) {
                 if (entry_name.empty()) {
                     fail("missing entry symbol");
                 }
+                entry_overridden = true;
+            } else if (!positional_only && argument.starts_with("--script=")) {
+                const auto script_name = argument.substr(std::string_view("--script=").size());
+                if (script_name.empty()) {
+                    fail("missing linker script name");
+                }
+                auto script = parse_linker_script(script_name);
+                inputs.insert(inputs.end(), std::make_move_iterator(script.inputs.begin()),
+                              std::make_move_iterator(script.inputs.end()));
+                if (!script.entry.empty()) {
+                    script_entry = std::move(script.entry);
+                }
             } else if (!positional_only && argument.starts_with('-')) {
                 fail("unknown option: " + std::string(argument));
             } else {
-                inputs.emplace_back(argument);
+                inputs.push_back({InputToken::Kind::file, argument});
             }
         }
-        if (inputs.empty()) {
+        const bool has_input =
+            std::any_of(inputs.begin(), inputs.end(), [](const InputToken& input) {
+                return input.kind == InputToken::Kind::file;
+            });
+        if (!has_input) {
             print_usage(argv[0]);
             return 1;
+        }
+        if (!entry_overridden && !script_entry.empty()) {
+            entry_name = std::move(script_entry);
         }
         return run_linker(output, inputs, entry_name);
     } catch (const std::exception& error) {
