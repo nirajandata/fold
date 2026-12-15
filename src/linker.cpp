@@ -448,16 +448,42 @@ struct InputToken {
     std::filesystem::path path;
 };
 
+struct ScriptOutputSection {
+    std::string name;
+    std::vector<std::string> patterns;
+    std::string alignment_expression;
+    std::string start_expression;
+};
+
+struct ScriptProvide {
+    std::string name;
+    std::string expression;
+};
+
+struct ScriptAssertion {
+    std::string expression;
+    std::string message;
+};
+
+struct LinkerScript {
+    std::vector<ScriptOutputSection> output_sections;
+    std::vector<ScriptProvide> provided_symbols;
+    std::vector<ScriptAssertion> assertions;
+    std::string initial_dot;
+    std::string final_dot;
+};
+
 struct ParsedScript {
     std::vector<InputToken> inputs;
     std::string entry;
+    LinkerScript script;
 };
 
 std::vector<std::string> tokenize_script(std::string_view source) {
     std::vector<std::string> tokens;
     for (std::size_t index = 0; index < source.size();) {
         const auto character = static_cast<unsigned char>(source[index]);
-        if (std::isspace(character) || source[index] == ';') {
+        if (std::isspace(character)) {
             ++index;
         } else if (source[index] == '#') {
             while (index < source.size() && source[index] != '\n') {
@@ -471,7 +497,9 @@ std::vector<std::string> tokenize_script(std::string_view source) {
                 fail("unterminated linker script comment");
             }
             index = end + 2;
-        } else if (source[index] == '(' || source[index] == ')' || source[index] == ',') {
+        } else if (source[index] == '(' || source[index] == ')' || source[index] == ',' ||
+                   source[index] == '{' || source[index] == '}' || source[index] == ':' ||
+                   source[index] == '=' || source[index] == ';') {
             tokens.emplace_back(1, source[index++]);
         } else if (source[index] == '"') {
             ++index;
@@ -492,7 +520,8 @@ std::vector<std::string> tokenize_script(std::string_view source) {
             while (index < source.size() &&
                    !std::isspace(static_cast<unsigned char>(source[index])) &&
                    source[index] != '(' && source[index] != ')' && source[index] != ',' &&
-                   source[index] != ';') {
+                   source[index] != '{' && source[index] != '}' && source[index] != ':' &&
+                   source[index] != '=' && source[index] != ';') {
                 ++index;
             }
             tokens.emplace_back(source.substr(start, index - start));
